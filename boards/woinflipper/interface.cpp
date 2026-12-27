@@ -5,17 +5,18 @@
 
 // WoinFlipper v1.0 buttons: each one shorts its GPIO to GND, the internal
 // pull-up keeps it HIGH when idle. Physical order left-to-right: Up, Down,
-// Back, OK.
+// Back, OK = GPIO 39, 40, 41, 42 (user-confirmed 2026-12-27; supersedes the
+// old 38-41 note).
 //
 // They ride Bruce's 6-button navigation layout (hal_buttons_poll_6,
 // src/hal/inputs/buttons.cpp): btn1=Prev, btn2=Next, btn5=Sel, btn6=Esc.
 // So Up=Prev, Down=Next, OK=Sel, Back=Esc. The layout's Up/Down slots
 // (btn3/btn4) have no physical button on this board and stay -1: poll_6
 // treats a negative pin as "not present" (pressed() returns false).
-#define UP_BTN 42
-#define DW_BTN 41
-#define BACK_BTN 39
-#define OK_BTN 40
+#define UP_BTN 39
+#define DW_BTN 40
+#define BACK_BTN 41
+#define OK_BTN 42
 #define BOOT_BTN 0 // the dev board's BOOT button, see bootButtonPoll()
 
 static DeviceButtons buttonsCfg() { return DeviceButtons{UP_BTN, DW_BTN, -1, -1, OK_BTN, BACK_BTN}; }
@@ -216,23 +217,143 @@ void _setup_gpio() {
     bruceConfig.ledBright = 25;
 }
 
+#ifdef WOIN_BTN_DIAG
+// TEMP DIAGNOSTIC (remove after hardware verification, 27-Dec): read-only watch
+// on the 4 button pins - press/release edges plus a 1 Hz level dump for the
+// first 90 s after boot. digitalRead() only: it cannot interfere with
+// hal_buttons_poll_6 state or bootButtonPoll. Mirrors every line to both
+// consoles: the IDF log (visible on the USB-C connector) and Arduino Serial
+// (UART0, not wired to USB-C but harmless if nothing listens). log_e and not
+// log_i because CORE_DEBUG_LEVEL=1 compiles info-level logs out entirely.
+static void woinBtnDiagLog(const char *fmt, ...) {
+    char buf[128];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    log_e("%s", buf);
+    Serial.println(buf);
+}
+
+static void woinBtnDiag() {
+    static const int8_t pins[4] = {UP_BTN, DW_BTN, BACK_BTN, OK_BTN};
+    static const char *names[4] = {"Up", "Down", "Back", "OK"};
+    static bool wasDown[4] = {false, false, false, false};
+    static unsigned long downAt[4] = {0, 0, 0, 0};
+    static unsigned long t0 = 0;
+    static unsigned long lastDump = 0;
+    static bool started = false;
+
+    if (!started) {
+        started = true;
+        t0 = lastDump = millis();
+    }
+
+    for (int i = 0; i < 4; i++) {
+        const bool down = digitalRead(pins[i]) == LOW; // pull-up: LOW = pressed
+        if (down && !wasDown[i]) {
+            wasDown[i] = true;
+            downAt[i] = millis();
+            woinBtnDiagLog("WOIN-BTN: %s (GPIO%d) DOWN", names[i], pins[i]);
+        } else if (!down && wasDown[i]) {
+            wasDown[i] = false;
+            woinBtnDiagLog(
+                "WOIN-BTN: %s (GPIO%d) UP held=%lums", names[i], pins[i], millis() - downAt[i]
+            );
+        }
+    }
+
+    if (millis() - t0 < 90000 && millis() - lastDump >= 1000) {
+        lastDump = millis();
+        woinBtnDiagLog(
+            "WOIN-BTN levels 39:%d 40:%d 41:%d 42:%d (1=idle 0=pressed)",
+            digitalRead(UP_BTN), digitalRead(DW_BTN), digitalRead(BACK_BTN), digitalRead(OK_BTN)
+        );
+    }
+}
+#endif
+
 /*********************************************************************
 ** Function: InputHandler
 ** Handles the variables PrevPress, NextPress, SelPress, AnyKeyPress and EscPress
 **********************************************************************/
 void InputHandler(void) {
-    // 4 physical buttons (Up/Down/Back/OK on 38-41; silent no-ops while they
+    // 4 physical buttons (Up/Down/Back/OK on 39-42; silent no-ops while they
     // are not soldered) + the BOOT-button gesture control (GPIO0), which keeps
     // the device fully navigable until the buttons are added - no reflash then.
+#ifdef WOIN_BTN_DIAG
+    woinBtnDiag();
+#endif
     hal_buttons_poll_6(buttonsCfg());
     bootButtonPoll();
 }
+
+#ifdef WOIN_TFT_DIAG
+// TEMP DIAGNOSTIC (remove after hardware verification, 27-Dec): boot display
+// test pattern. Solid fills prove the colour channels and backlight; the
+// grid/frame screen proves geometry (offsets, rotation) at 16 px pitch. Runs
+// from _late_setup_gpio() before the stuck-pin scan; ~12.5 s total.
+static void woinTftDiag() {
+    // log_e: visible at CORE_DEBUG_LEVEL=1 (log_i is compiled out there).
+    log_e("WOIN-TFT-DIAG: rotation=%d colorInverted=%d", bruceConfigPins.rotation, bruceConfig.colorInverted);
+#ifdef TFT_DISPLAY_FREQ
+    log_e("WOIN-TFT-DIAG: freq=%uMHz (TFT_DISPLAY_FREQ)", (unsigned)(TFT_DISPLAY_FREQ / 1000000));
+#else
+    log_e("WOIN-TFT-DIAG: freq=library default (TFT_DISPLAY_FREQ not set)");
+#endif
+
+    const int16_t w = tft.width();
+    const int16_t h = tft.height();
+
+    // Solid fills: label colour picked to contrast with the fill, drawn with
+    // the fill itself as the text background so the label stays readable.
+    struct {
+        uint32_t fill;
+        uint32_t fg;
+        const char *name;
+    } fills[] = {
+        {TFT_RED, TFT_WHITE, "RED"},   {TFT_GREEN, TFT_BLACK, "GREEN"},
+        {TFT_BLUE, TFT_WHITE, "BLUE"}, {TFT_WHITE, TFT_BLACK, "WHITE"},
+        {TFT_BLACK, TFT_WHITE, "BLACK"},
+    };
+    tft.setTextSize(2);
+    for (uint8_t i = 0; i < 5; i++) {
+        tft.fillScreen(fills[i].fill);
+        tft.setTextColor(fills[i].fg, fills[i].fill);
+        tft.drawCentreString(fills[i].name, w / 2, h / 2 - 8, 2);
+        delay(1500);
+    }
+
+    // Geometry screen on the app background: 1 px frame + 16 px grid, corner
+    // labels with pixel coordinates and centre text. tft.width()/height() make
+    // it fit portrait (128x160) and landscape (160x128) alike.
+    tft.fillScreen(bruceConfig.bgColor);
+    tft.drawRect(0, 0, w, h, bruceConfig.priColor);
+    for (int16_t x = 16; x < w; x += 16) tft.drawFastVLine(x, 0, h, bruceConfig.priColor);
+    for (int16_t y = 16; y < h; y += 16) tft.drawFastHLine(0, y, w, bruceConfig.priColor);
+    tft.setTextColor(bruceConfig.priColor, bruceConfig.bgColor);
+    tft.setTextSize(1);
+    tft.drawString("TL 0,0", 2, 2);
+    tft.drawRightString(String("TR ") + (w - 1) + ",0", w - 2, 2);
+    tft.drawString(String("BL 0,") + (h - 1), 2, h - 10);
+    tft.drawRightString(String("BR ") + (w - 1) + "," + (h - 1), w - 2, h - 10);
+    tft.setTextSize(2);
+    tft.drawCentreString("TFT DIAG", w / 2, h / 2 - 16, 2);
+    tft.drawCentreString(String("rot ") + bruceConfigPins.rotation, w / 2, h / 2 + 8, 2);
+    tft.setTextSize(1);
+    delay(5000);
+    tft.fillScreen(bruceConfig.bgColor);
+}
+#endif
 
 // TEMP DIAGNOSTIC (remove after hardware verification, 22-Dec): electrical test
 // of the BOOT button (GPIO0) and the 4 button pins. On boot the screen asks to
 // HOLD BOOT for 5 s, then shows BOOT OK (green) / BOOT DEAD (red) plus any
 // button pin stuck LOW. Same facts go to the IDF console (log_e).
 void _late_setup_gpio() {
+#ifdef WOIN_TFT_DIAG
+    woinTftDiag(); // display test pattern first, then the button scan below
+#endif
     const uint8_t pins[] = {39, 40, 41, 42};
     bool stuck[4] = {false, false, false, false};
     const bool bootRestLow = digitalRead(0) == LOW;
